@@ -878,12 +878,14 @@ def run_offline_recalculation(
         )
         for page in cached_pages
     }
+    bot_username = (args.bot_username
+                    or os.environ.get("BOT_USERNAME", "")).strip()
     print(f"Loaded cached pages (offline): {len(pageids)}")
     processed, skipped_bots, changed, failed = process_pages(
         args=args,
         session=None,
         wiki_api="",
-        bot_username="",
+        bot_username=bot_username,
         xml_path=xml_path,
         pageids=pageids,
         pages_by_id=pages_by_id,
