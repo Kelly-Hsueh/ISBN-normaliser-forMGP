@@ -21,10 +21,15 @@ A standalone normalisation tool and MediaWiki bot for the {{[ISBN](https://mzh.m
   - Environment loading, HTTP helpers, login/CSRF auth, page read/write
   - No ISBN-specific logic; can be reused by other MediaWiki bot scripts
 
+- **database.py** — SQLite page cache layer
+  - Provides a local snapshot cache for `transcludedin` mode (saved to `data/wikibot.db` by default)
+  - Compares changes by revision ID (`revid`) and content hash (`sha1`), fetching page content only for new or modified pages
+
 - **mw_isbn_bot.py** — MediaWiki bot runtime
   - Supports multiple page fetch strategies (selected via `--query` / `-q`)
-  - `transcludedin`: fetch pages transcluding Template:ISBN and their revisions via `generator=transcludedin`
-  - `booksource-search`: find pages containing `Special:BookSources/` links via `insource:` full-text search
+  - `transcludedin`: fetch pages transcluding Template:ISBN and their revisions via `generator=transcludedin`, with incremental updates backed by the SQLite cache
+  - `booksource-search`: find pages containing `Special:BookSources/` links via `insource:` full-text search (does not use the cache)
+  - Supports `--offline` mode for offline dry runs directly against the local SQLite cache
   - Automatic pagination via API `continue` and revision continuation (`rvcontinue`)
   - Detect and log API size limit warnings while continuing to fetch remaining data
   - Allowbots compliance check before editing
@@ -115,6 +120,9 @@ python mw_isbn_bot.py --max-edits 10
 # Specify a fetch strategy
 python mw_isbn_bot.py -q ti --dry-run         # transcludedin, short form
 python mw_isbn_bot.py -q bs --dry-run         # booksource-search, short form
+
+# Offline dry run against the local SQLite cache (no Wiki API requests)
+python mw_isbn_bot.py --offline
 ```
 
 Credentials can also be passed directly on the command line (not recommended for regular use):
@@ -150,7 +158,13 @@ File: `.github/workflows/isbn-normaliser-bot.yml`
 2. **Scheduled execution**
   - Runs automatically on the 1st of every other month at UTC `20:15` (cron: `15 20 1 */2 *`)
 
-3. **Running multiple strategies (optional)**
+3. **SQLite cache persistence (`transcludedin` mode)**
+  - When the resolved fetch strategy is `transcludedin` and `DB_KEY` is configured in repository Secrets, the workflow installs `age` and `zstd`
+  - Before running, downloads and decrypts `wikibot.db.zst.age` from the draft release `db-cache` to `data/wikibot.db`
+  - When the run completes normally (exit code `0`) or with partial page edit failures (exit code `2`), recompresses, encrypts, and uploads the updated cache to overwrite the release asset
+  - If the strategy is `booksource-search` or `DB_KEY` is not set, skips cache synchronisation and runs directly
+
+4. **Running multiple strategies (optional)**
   - Use a GHA matrix to run strategies in parallel:
     ```yaml
     strategy:
@@ -184,9 +198,9 @@ File: `.github/workflows/update-booksource-aliases.yml`
   - Biannual scheduled run on January 1st and July 1st at UTC `03:05` (cron: `05 3 1 1,7 *`)
 
 2. **Behaviour**
-  - Fetches all localised aliases for the `Booksources` special page from the MoegirlPedia API
-  - Canonicalises them (casefold, strip spaces and underscores) and updates the `BOOKSOURCE_PAGE_ALIASES` constant in `isbn_template_normalise.py` in-place
-  - Idempotent — commits only when the value actually changes
+  - Runs `update_booksource_aliases.py` to fetch all localised aliases for the `Booksources` special page from the MoegirlPedia API
+  - Canonicalises them (casefold, strip spaces and underscores) and writes them to `booksource_aliases.json`
+  - Commits nothing when the alias list has not changed
 
 3. **Required permission**
   - Workflow declares `contents: write` to allow commit and push
@@ -202,13 +216,20 @@ File: `.github/workflows/update-booksource-aliases.yml`
   - `ChangeReport` dataclass tracks four change types: BookSources link replacement, hyphen normalisation, ISBN-10 conversion, ISBNT merge
   - Reused by `mw_isbn_bot.py` and template-oriented CLI workflows
 
+- `database.py`:
+  - Handles SQLite cache table initialisation, batch reads/writes, stale page cleanup, and integrity checks on close
+
+- `booksource_aliases.json` and `update_booksource_aliases.py`:
+  - `booksource_aliases.json` stores localised aliases for the `Booksources` special page, read by `isbn_template_normalise.py` at startup (falling back to built-in defaults if missing)
+  - `update_booksource_aliases.py` fetches the latest aliases from the Wiki API and updates this JSON file
+
 - `mw_bot_core.py`:
   - Generic MediaWiki infrastructure (env loading, HTTP, auth, page read/write)
   - No ISBN-specific dependencies; can be reused by other bot scripts directly
 
 - `mw_isbn_bot.py`:
   - MediaWiki bot entrypoint
-  - Handles login, paginated page fetch, Allowbots checks, per-page summary composition, and edit submission
+  - Handles login, paginated page fetch with incremental cache updates, Allowbots checks, per-page summary composition, and edit submission
 
 - `RangeMessage.xml`:
   - ISBN range rule source file
@@ -249,13 +270,13 @@ The repository already contains defaults for MoegirlPedia:
 WIKI_API=https://mzh.moegirl.org.cn/api.php
 USER_AGENT=ISBNNormaliser-Bot/1.1 (...)
 TEMPLATE_TITLE=Template:ISBN|Template:ISBNT|Template:Cite book
-DEFAULT_QUERY=transcludedin
+DEFAULT_QUERY=booksource-search
 XML_PATH=RangeMessage.xml
 REHYPHENATE_EQUAL_LABEL=false
 TO13=false
 SUMMARY=根据 ISO 2108:2017（...）自动调整ISBN（...）
 EDIT_TAGS=Bot
-UPDATE_STATUS_PAGE=false
+UPDATE_STATUS_PAGE=true
 ```
 
 | Variable | CLI flag | Description |
@@ -263,8 +284,9 @@ UPDATE_STATUS_PAGE=false
 | `WIKI_API` | `--wiki-api` | MediaWiki API endpoint |
 | `USER_AGENT` | `--user-agent` | HTTP User-Agent string |
 | `TEMPLATE_TITLE` | `--template-title` | Template name(s), `\|`-separated |
-| `DEFAULT_QUERY` | `--query` / `-q` | Default fetch strategy |
+| `DEFAULT_QUERY` | `--query` / `-q` | Default fetch strategy (built-in fallback is `transcludedin` if unset in `.env`) |
 | `XML_PATH` | `--xml` | Path to RangeMessage.xml |
+| `DB_PATH` | `--db-path` | Path to SQLite cache file (default: `data/wikibot.db`); the cache does not distinguish between wikis, so use separate paths for different wikis |
 | `REHYPHENATE_EQUAL_LABEL` | `--rehyphenate-equal-label` | Merge semantically equal params into ISBNT |
 | `TO13` | `-to13` | Convert ISBN-10 to ISBN-13 |
 | `SUMMARY` | `--summary` | ISO 2108 notice appended to every edit summary |
@@ -274,6 +296,9 @@ UPDATE_STATUS_PAGE=false
 > [!NOTE]
 > `UPDATE_STATUS_PAGE` defaults to `false`. When enabled, the bot writes its status to a subpage under its own user page; a fork may not need this status page.
 > This repository's shipped `.env` sets it to `true`, which is the upstream bot's configuration. If you fork this project, keep or reset it according to your deployment needs.
+
+> [!WARNING]
+> The current SQLite cache (`pages` table) does not distinguish between target wikis. If you run the bot against multiple different wikis, be sure to configure a separate database path for each wiki via `DB_PATH` or `--db-path`; otherwise, sharing the same cache will lead to unexpected results (such as cache mix-ups, unintended deletions, or overwrites).
 
 To adapt to a different wiki, edit this file and commit the change. All fields can be overridden temporarily via the corresponding CLI flag.
 
@@ -288,7 +313,7 @@ BOT_PASSWORD=your_bot_password_here
 
 ### GitHub Actions
 
-Only `BOT_USERNAME` and `BOT_PASSWORD` need to be added to GitHub Secrets. Public configuration is carried in by `actions/checkout` automatically — no extra steps required.
+Add `BOT_USERNAME` and `BOT_PASSWORD` to GitHub Secrets. To enable cache persistence in `transcludedin` mode, also generate a keypair with `age-keygen` and store the private key in the `DB_KEY` secret. Public configuration is carried in by `actions/checkout` automatically — no extra steps required.
 
 ### Priority
 

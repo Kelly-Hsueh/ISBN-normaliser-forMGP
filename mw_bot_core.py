@@ -378,6 +378,25 @@ def extract_baserevid(page: dict[str, Any]) -> str:
     return str(revid) if revid is not None else ""
 
 
+def extract_main_sha1(page: dict[str, Any]) -> str | None:
+    """Extract the main slot's sha1 under formatversion=2 and rvslots=main."""
+    revisions = page.get("revisions")
+    if not isinstance(revisions, list) or not revisions:
+        return None
+    rev0 = revisions[0]
+    if not isinstance(rev0, dict):
+        return None
+    slots = rev0.get("slots")
+    if isinstance(slots, dict):
+        main = slots.get("main")
+        if isinstance(main, dict):
+            sha1 = main.get("sha1")
+            if isinstance(sha1, str) and sha1:
+                return sha1
+    sha1 = rev0.get("sha1")
+    return sha1 if isinstance(sha1, str) and sha1 else None
+
+
 # ---------------------------------------------------------------------------
 # Paginated fetch helpers
 # ---------------------------------------------------------------------------
@@ -420,6 +439,7 @@ def fetch_transcluded_pages_with_revisions(
     session: requests.Session,
     wiki_api: str,
     template_title: str,
+    rvprop: str = "content|ids|sha1",
 ) -> tuple[list[int], dict[int, dict[str, Any]], str]:
     pageids: list[int] = []
     seen: set[int] = set()
@@ -434,7 +454,7 @@ def fetch_transcluded_pages_with_revisions(
         "titles": template_title,
         "generator": "transcludedin",
         "formatversion": 2,
-        "rvprop": "content|ids",
+        "rvprop": rvprop,
         "rvslots": "main",
         "gtilimit": "max",
         "curtimestamp": 1,
@@ -503,7 +523,7 @@ def fetch_pages_by_pageids_with_revisions(
                 "maxlag": _MAXLAG,
                 "prop": "revisions",
                 "pageids": "|".join(str(pid) for pid in chunk),
-                "rvprop": "content|ids",
+                "rvprop": "content|ids|sha1",
                 "rvslots": "main",
                 "curtimestamp": 1,
             },

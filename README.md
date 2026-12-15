@@ -21,10 +21,15 @@
   - 读取环境变量，封装 HTTP 请求，处理登录和 CSRF 认证，以及页面读写
   - 不包含 ISBN 相关逻辑，可以供其他 MediaWiki 机器人复用
 
+- **database.py** — SQLite 页面缓存层
+  - 为 `transcludedin` 模式提供本地快照缓存（默认保存至 `data/wikibot.db`）
+  - 按修订版本编号（`revid`）和内容摘要（`sha1`）比对变更，只拉取新增或改动页面的正文
+
 - **mw_isbn_bot.py** — MediaWiki 机器人程序
   - 支持多种页面查询策略（通过 `--query` / `-q` 选择）
-  - `transcludedin`：使用 `generator=transcludedin` 获取嵌入 Template:ISBN 的页面及其修订版本
-  - `booksource-search`：通过 `insource:` 进行全文检索，查找包含 `Special:BookSources/` 链接的页面
+  - `transcludedin`：使用 `generator=transcludedin` 获取嵌入 Template:ISBN 的页面及其修订版本，并结合 SQLite 缓存增量更新
+  - `booksource-search`：通过 `insource:` 进行全文检索，查找包含 `Special:BookSources/` 链接的页面（不使用缓存）
+  - 支持 `--offline` 模式，直接基于本地 SQLite 缓存执行离线试运行
   - 自动处理 API 分页（continue）和修订版本的后续获取（rvcontinue）
   - 当 API 返回的结果达到大小限制时，输出警告并继续获取后续数据
   - 检查 Allowbots 规则，确认允许后再编辑页面
@@ -115,6 +120,9 @@ python mw_isbn_bot.py --max-edits 10
 # 指定查询策略
 python mw_isbn_bot.py -q ti --dry-run          # transcludedin，使用缩写
 python mw_isbn_bot.py -q bs --dry-run          # booksource-search，使用缩写
+
+# 基于本地 SQLite 缓存离线试运行（不访问 wiki API）
+python mw_isbn_bot.py --offline
 ```
 
 也可在命令行中临时覆盖凭据（不建议常用）：
@@ -150,7 +158,13 @@ python mw_isbn_bot.py \
 2. **定时执行**
   - 每两个月的 1 日 UTC `20:15` 自动运行（cron: `15 20 1 */2 *`）
 
-3. **多策略并行（可选）**
+3. **SQLite 缓存持久化（`transcludedin` 模式）**
+  - 当解析后的查询策略为 `transcludedin` 且仓库 Secrets 中配置了 `DB_KEY` 时，工作流会安装 `age` 与 `zstd`
+  - 运行前从草稿 Release `db-cache` 下载并解密 `wikibot.db.zst.age` 到 `data/wikibot.db`
+  - 运行正常结束（退出码 `0`）或存在部分页面编辑失败（退出码 `2`）时，会将更新后的缓存重新压缩加密并上传覆盖
+  - 若策略为 `booksource-search` 或未配置 `DB_KEY`，则跳过缓存同步步骤直接运行
+
+4. **多策略并行（可选）**
   - 如需同时运行多种查询策略，可以在 GHA 中使用矩阵策略：
     ```yaml
     strategy:
@@ -184,9 +198,9 @@ python mw_isbn_bot.py \
   - 每年 1 月 1 日和 7 月 1 日 UTC `03:05` 自动执行（cron: `05 3 1 1,7 *`）
 
 2. **运行方式**
-  - 从萌娘百科 API 获取 `Booksources` 特殊页面的全部本地化别名
-  - 对别名进行规范化（casefold、去除空格和下划线）后，直接更新 `isbn_template_normalise.py` 中的 `BOOKSOURCE_PAGE_ALIASES` 常量
-  - 常量值没有变化时，不提交文件
+  - 运行 `update_booksource_aliases.py`，从萌娘百科 API 获取 `Booksources` 特殊页面的全部本地化别名
+  - 对别名进行规范化（casefold、去除空格和下划线）后，写入 `booksource_aliases.json`
+  - 别名列表没有变化时，不提交文件
 
 3. **权限要求**
   - 工作流已声明 `contents: write`，用于提交更新
@@ -202,13 +216,20 @@ python mw_isbn_bot.py \
   - `ChangeReport` 数据类记录四类改动：BookSources 链接替换、连字符规范化、ISBN-10 转换和 ISBNT 合并
   - 供 `mw_isbn_bot.py` 和命令行模板处理功能复用
 
+- `database.py`：
+  - 负责 SQLite 缓存表的初始化、批量读写、过期页面清理和关闭时的完整性检查
+
+- `booksource_aliases.json` 与 `update_booksource_aliases.py`：
+  - `booksource_aliases.json` 保存 `Booksources` 特殊页面的本地化别名，`isbn_template_normalise.py` 在启动时读取该文件（文件缺失时回退到内置默认值）
+  - `update_booksource_aliases.py` 负责从 wiki API 拉取最新别名并更新该 JSON 文件
+
 - `mw_bot_core.py`：
   - 通用 MediaWiki 工具（读取环境变量、处理 HTTP 请求、认证和页面读写）
   - 不依赖任何 ISBN 相关逻辑，可以供其他机器人脚本直接复用
 
 - `mw_isbn_bot.py`：
   - MediaWiki 机器人的启动入口
-  - 负责登录、分页获取页面、检查 Allowbots、按页面生成编辑摘要和提交编辑
+  - 负责登录、分页与增量缓存拉取、检查 Allowbots、按页面生成编辑摘要和提交编辑
 
 - `RangeMessage.xml`：
   - ISBN 号段规则文件
@@ -238,7 +259,7 @@ python mw_isbn_bot.py \
 
 | 文件 | 是否纳入版本控制 | 用途 |
 |------|----------------|------|
-| `.env` | ✅ 提交到仓库 | Wiki 地址、UA、模板名称和默认查询策略 |
+| `.env` | ✅ 提交到仓库 | wiki 地址、UA、模板名称和默认查询策略 |
 | `.env.pwd` | ❌ 已在 `.gitignore` 中 | 机器人账号凭据 |
 
 ### `.env`（公共配置，随仓库提供）
@@ -249,13 +270,13 @@ python mw_isbn_bot.py \
 WIKI_API=https://mzh.moegirl.org.cn/api.php
 USER_AGENT=ISBNNormaliser-Bot/1.1 (...)
 TEMPLATE_TITLE=Template:ISBN|Template:ISBNT|Template:Cite book
-DEFAULT_QUERY=transcludedin
+DEFAULT_QUERY=booksource-search
 XML_PATH=RangeMessage.xml
 REHYPHENATE_EQUAL_LABEL=false
 TO13=false
 SUMMARY=根据 ISO 2108:2017（...）自动调整ISBN（...）
 EDIT_TAGS=Bot
-UPDATE_STATUS_PAGE=false
+UPDATE_STATUS_PAGE=true
 ```
 
 | 变量 | 对应 CLI 参数 | 说明 |
@@ -263,8 +284,9 @@ UPDATE_STATUS_PAGE=false
 | `WIKI_API` | `--wiki-api` | MediaWiki API 地址 |
 | `USER_AGENT` | `--user-agent` | HTTP User-Agent |
 | `TEMPLATE_TITLE` | `--template-title` | 模板名称（可以填写多个，以 `\|` 分隔） |
-| `DEFAULT_QUERY` | `--query` / `-q` | 默认查询策略 |
+| `DEFAULT_QUERY` | `--query` / `-q` | 默认查询策略（`.env` 未配置时内置回退为 `transcludedin`） |
 | `XML_PATH` | `--xml` | RangeMessage.xml 路径 |
+| `DB_PATH` | `--db-path` | SQLite 缓存文件路径（默认 `data/wikibot.db`）；缓存不区分 Wiki，多站点使用时需分别指定不同路径 |
 | `REHYPHENATE_EQUAL_LABEL` | `--rehyphenate-equal-label` | 语义相同时合并为 ISBNT |
 | `TO13` | `-to13` | 将 ISBN-10 转换为 ISBN-13 |
 | `SUMMARY` | `--summary` | ISO 2108 说明文字（附加到每条摘要末尾） |
@@ -274,6 +296,9 @@ UPDATE_STATUS_PAGE=false
 > [!NOTE]
 > `UPDATE_STATUS_PAGE` 的默认值为 `false`。启用后，机器人会向自己的用户子页面写入状态；派生项目可能不需要这个状态页。
 > 本仓库自带的 `.env` 已将其显式设置为 `true`，这是源机器人使用的配置。使用派生项目时，请根据部署需求保留或改为 `false`。
+
+> [!WARNING]
+> 当前 SQLite 缓存（`pages` 表）不区分目标 Wiki。如果将本工具用于多个不同的 Wiki，请务必通过 `DB_PATH` 或 `--db-path` 为每个 Wiki 分别配置独立的数据库路径，否则会导致缓存串用、误删或覆盖等预期外的结果。
 
 如需适配其他 Wiki，修改此文件后提交即可。所有字段都可以通过对应的命令行参数临时覆盖。
 
@@ -288,7 +313,7 @@ BOT_PASSWORD=your_bot_password_here
 
 ### GitHub Actions
 
-只需在 GitHub Secrets 中配置 `BOT_USERNAME` 和 `BOT_PASSWORD`。公共配置会由 `actions/checkout` 随代码带入工作目录，无需额外设置。
+需要在 GitHub Secrets 中配置 `BOT_USERNAME` 和 `BOT_PASSWORD`。如果要在 `transcludedin` 模式下启用缓存持久化，还需通过 `age-keygen` 生成密钥，并将私钥配置到 `DB_KEY` Secret 中。公共配置会由 `actions/checkout` 随代码带入工作目录，无需额外设置。
 
 ### 优先级
 

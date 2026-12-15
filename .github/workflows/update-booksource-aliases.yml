@@ -21,7 +21,7 @@ jobs:
               run: |
                   git config --local user.name "github-actions[bot]"
                   git config --local user.email "github-actions[bot]@users.noreply.github.com"
-                  git add isbn_template_normalise.py
+                  git add booksource_aliases.json
                   commit_title="chore(deps): update BOOKSOURCE_PAGE_ALIASES"
                   if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
                     commit_body="triggered manually by @${GITHUB_ACTOR}."

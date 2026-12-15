@@ -1,12 +1,11 @@
 import json
-import re
-import sys
 import urllib.request
 from pathlib import Path
 
 WIKI_API_ENV = "WIKI_API"
 USER_AGENT_ENV = "USER_AGENT"
 BOOKSOURCE_REALNAME = "Booksources"
+ALIASES_PATH = Path("booksource_aliases.json")
 
 
 def load_env(path):
@@ -68,23 +67,16 @@ def main():
             "refusing to overwrite the committed aliases")
 
     sorted_aliases = sorted(aliases)
-    aliases_repr = "frozenset({" + ", ".join(
-        repr(alias) for alias in sorted_aliases) + "})"
+    new_text = json.dumps(sorted_aliases, ensure_ascii=False, indent=2) + "\n"
+    old_text = (ALIASES_PATH.read_text(encoding="utf-8")
+                if ALIASES_PATH.is_file() else "")
 
-    path = Path("isbn_template_normalise.py")
-    text = path.read_text(encoding="utf-8")
-    new_text = re.sub(
-        r"BOOKSOURCE_PAGE_ALIASES\s*=\s*frozenset\(\s*\{[^}]*\}\s*\)",
-        lambda _match: f"BOOKSOURCE_PAGE_ALIASES = {aliases_repr}",
-        text,
-    )
-
-    if new_text == text:
-        print("BOOKSOURCE_PAGE_ALIASES is already up to date.")
+    if new_text == old_text:
+        print("booksource_aliases.json is already up to date.")
         return
 
-    path.write_text(new_text, encoding="utf-8")
-    print(f"Updated BOOKSOURCE_PAGE_ALIASES: {sorted_aliases}")
+    ALIASES_PATH.write_text(new_text, encoding="utf-8")
+    print(f"Updated booksource_aliases.json: {sorted_aliases}")
 
 
 if __name__ == "__main__":

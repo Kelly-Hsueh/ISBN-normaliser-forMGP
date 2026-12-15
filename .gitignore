@@ -40,3 +40,6 @@ wheels/
 
 # VS Code workspace
 *.code-workspace
+
+# Local SQLite cache
+data/

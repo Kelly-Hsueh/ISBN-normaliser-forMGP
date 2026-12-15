@@ -1,9 +1,9 @@
 name: ISBN Normaliser Bot
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
-  group: ${{ github.workflow }}
+  group: wikibot-persistent-database
   cancel-in-progress: false
 
 on:
@@ -46,7 +46,62 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Resolve cache strategy
+        id: strategy
+        env:
+          DB_KEY: ${{ secrets.DB_KEY }}
+          INPUT_QUERY: ${{ github.event.inputs.query }}
+        run: |
+          QUERY="$INPUT_QUERY"
+          if [ -z "$QUERY" ] && [ -f .env ]; then
+            QUERY=$(grep -E '^DEFAULT_QUERY=' .env | tail -n 1 | cut -d '=' -f 2- | tr -d '[:space:]')
+          fi
+          if [ -z "$QUERY" ]; then
+            QUERY="transcludedin"
+          fi
+          if [ "$QUERY" = "transcludedin" ] || [ "$QUERY" = "ti" ]; then
+            IS_TI="true"
+          else
+            IS_TI="false"
+          fi
+          if [ "$IS_TI" = "true" ] && [ -n "$DB_KEY" ]; then
+            echo "use_cache=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_cache=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install age and zstd
+        if: steps.strategy.outputs.use_cache == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y age zstd
+
+      - name: Download and decrypt SQLite cache
+        if: steps.strategy.outputs.use_cache == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DB_KEY: ${{ secrets.DB_KEY }}
+        run: |
+          set -euo pipefail
+          TAG="db-cache"
+          ASSET="wikibot.db.zst.age"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Draft release '$TAG' does not exist yet; starting with empty cache."
+            exit 0
+          fi
+          if ! gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx "$ASSET"; then
+            echo "Asset '$ASSET' not found in release '$TAG'; starting with empty cache."
+            exit 0
+          fi
+          mkdir -p data
+          gh release download "$TAG" --pattern "$ASSET" --output "/tmp/$ASSET"
+          KEY_FILE=$(mktemp)
+          trap 'rm -f "$KEY_FILE" "/tmp/$ASSET"' EXIT
+          printf '%s\n' "$DB_KEY" > "$KEY_FILE"
+          age -d -i "$KEY_FILE" "/tmp/$ASSET" | zstd -d -o data/wikibot.db
+
       - name: Run ISBN Normaliser Bot
+        id: bot
         env:
           BOT_USERNAME: ${{ secrets.BOT_USERNAME }}
           BOT_PASSWORD: ${{ secrets.BOT_PASSWORD }}
@@ -61,4 +116,38 @@ jobs:
           if [ -n "${{ github.event.inputs.max_edits }}" ]; then
             ARGS="$ARGS --max-edits ${{ github.event.inputs.max_edits }}"
           fi
+          set +e
           python mw_isbn_bot.py $ARGS
+          EXIT_CODE=$?
+          set -e
+          echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+          if [ "$EXIT_CODE" -ne 0 ] && [ "$EXIT_CODE" -ne 2 ]; then
+            exit "$EXIT_CODE"
+          fi
+
+      - name: Compress, encrypt and upload SQLite cache
+        if: steps.strategy.outputs.use_cache == 'true' && (steps.bot.outputs.exit_code == '0' || steps.bot.outputs.exit_code == '2')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DB_KEY: ${{ secrets.DB_KEY }}
+        run: |
+          set -euo pipefail
+          if [ ! -f data/wikibot.db ]; then
+            echo "data/wikibot.db does not exist; skipping upload."
+            exit 0
+          fi
+          TAG="db-cache"
+          ASSET="wikibot.db.zst.age"
+          KEY_FILE=$(mktemp)
+          trap 'rm -f "$KEY_FILE" "/tmp/$ASSET"' EXIT
+          printf '%s\n' "$DB_KEY" > "$KEY_FILE"
+          PUB_KEY=$(age-keygen -y "$KEY_FILE")
+          zstd -c data/wikibot.db | age -r "$PUB_KEY" -o "/tmp/$ASSET"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --title "WikiBot SQLite Cache" --notes "Encrypted SQLite cache for transcludedin runs."
+          fi
+          gh release upload "$TAG" "/tmp/$ASSET" --clobber
+
+      - name: Fail workflow if bot reported partial edit failures
+        if: steps.bot.outputs.exit_code == '2'
+        run: exit 2

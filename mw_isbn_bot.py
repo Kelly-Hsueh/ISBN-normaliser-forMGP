@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -11,6 +12,20 @@ from typing import Any, Callable
 
 import requests
 
+from database import (
+    DEFAULT_DB_PATH,
+    close_db,
+    compute_content_sha1,
+    delete_stale_pages,
+    init_db,
+    is_cache_empty,
+    iter_cached_pages,
+    load_cached_pages,
+    update_page_metadata_batch,
+    upsert_page,
+    upsert_pages_batch,
+)
+from isbn_normalise import Group, load_groups
 from mw_bot_core import (
     _MAXLAG,
     _TIMEOUT,
@@ -23,6 +38,7 @@ from mw_bot_core import (
     edit_page_text,
     extract_baserevid,
     extract_main_content,
+    extract_main_sha1,
     fetch_pages_by_pageids_with_revisions,
     fetch_transcluded_pages_with_revisions,
     get_csrf_token,
@@ -320,21 +336,25 @@ _QUERY_STRATEGIES: dict[str, _FetchFn] = {
 # ---------------------------------------------------------------------------
 
 
+def _default_template_map(template_titles: str | None) -> dict[str, str]:
+    preferred: dict[str, str] = {}
+    if not template_titles:
+        return preferred
+    for title in template_titles.split("|"):
+        frag = title.rsplit(":", 1)[-1].strip()
+        if not frag:
+            continue
+        if key := canonicalise_title_fragment(frag):
+            preferred.setdefault(key, frag)
+    return preferred
+
+
 def resolve_template_aliases(
     session: requests.Session,
     wiki_api: str,
     template_titles: str | None,
 ) -> dict[str, str]:
-    preferred: dict[str, str] = {}
-    if template_titles:
-        for title in template_titles.split("|"):
-            frag = title.rsplit(":", 1)[-1].strip()
-            if not frag:
-                continue
-            if key := canonicalise_title_fragment(frag):
-                preferred.setdefault(key, frag)
-    if not template_titles:
-        preferred = {}
+    preferred = _default_template_map(template_titles)
 
     try:
         data = api_post_json(
@@ -389,6 +409,7 @@ def normalise_page_isbn_templates(
     args: argparse.Namespace,
     xml_path: Path,
     template_preferred_map: dict[str, str] | None = None,
+    groups: list[Group] | None = None,
 ) -> tuple[str, ChangeReport]:
     return normalise_isbn_templates(
         content,
@@ -396,6 +417,7 @@ def normalise_page_isbn_templates(
         convert_10_to_13=args.to13,
         rehyphenate_equal_label=args.rehyphenate_equal_label,
         template_preferred_map=template_preferred_map,
+        groups=groups,
     )
 
 
@@ -440,7 +462,7 @@ def compose_summary(report: ChangeReport, iso_summary: str) -> str:
 
 
 def _try_apply_changes(
-    session: requests.Session,
+    session: requests.Session | None,
     wiki_api: str,
     pageid: int,
     title: str,
@@ -452,19 +474,20 @@ def _try_apply_changes(
     baserevid: str,
     start_timestamp: str,
     summary: str,
-) -> tuple[bool, bool]:
+) -> tuple[bool, bool, int | None]:
     """Apply changes to page (dry-run or real edit).
 
-    Returns: (changed_flag, failed_flag)
+    Returns: (changed_flag, failed_flag, new_revid)
     """
     if args.dry_run:
         print(
             f"[DRY-RUN][CHANGE] pageid={pageid} title={title} replacements={replacements}"
         )
-        return True, False
+        return True, False, None
 
+    assert session is not None
     try:
-        edit_page_text(
+        result = edit_page_text(
             session=session,
             wiki_api=wiki_api,
             pageid=pageid,
@@ -477,35 +500,135 @@ def _try_apply_changes(
             starttimestamp=start_timestamp,
             tags=args.edit_tags,
         )
+        new_revid_raw = result.get("edit", {}).get("newrevid")
+        new_revid = int(new_revid_raw) if isinstance(new_revid_raw,
+                                                     int) else None
         print(
             f"[EDITED] pageid={pageid} title={title} replacements={replacements}"
         )
         time.sleep(_EDIT_INTERVAL)
-        return True, False
+        return True, False, new_revid
     except MediaWikiEditError as exc:
         label = _SKIP_EDIT_LABELS.get(exc.code)
         if label is None:
             print(
                 f"\033[91m[FAILED] pageid={pageid} title={title} error={exc}\033[0m",
                 file=sys.stderr)
-            return False, True
+            return False, True, None
         print(f"\033[93m[SKIP][{label}] pageid={pageid} title={title}\033[0m")
-        return False, False
-    except RuntimeError as exc:
-        print(
-            f"\033[91m[FAILED] pageid={pageid} title={title} error={exc}\033[0m",
-            file=sys.stderr)
-        return False, True
+        return False, False, None
     except Exception as exc:
         print(
             f"\033[91m[FAILED] pageid={pageid} title={title} error={exc}\033[0m",
             file=sys.stderr)
-        return False, True
+        return False, True, None
+
+
+def _maybe_update_edited_cache(
+    db_conn: sqlite3.Connection | None,
+    args: argparse.Namespace,
+    pageid: int,
+    page: dict[str, Any],
+    title: str,
+    new_revid: int | None,
+    new_text: str,
+    status_page_title: str,
+) -> None:
+    if (db_conn is None or args.dry_run or new_revid is None
+            or title == status_page_title):
+        return
+    upsert_page(
+        db_conn,
+        page_id=pageid,
+        ns=int(page.get("ns", 0)),
+        title=title,
+        latest_revision_id=new_revid,
+        wiki_sha1=compute_content_sha1(new_text),
+        content=new_text,
+    )
+
+
+def _process_page_entry(
+    pageid: int,
+    page: dict[str, Any],
+    args: argparse.Namespace,
+    session: requests.Session | None,
+    wiki_api: str,
+    assert_user: str,
+    xml_path: Path,
+    csrf_token: str,
+    start_timestamp: str,
+    template_preferred_map: dict[str, str] | None,
+    loaded_groups: list[Group],
+    changed_so_far: int,
+    db_conn: sqlite3.Connection | None,
+    status_page_title: str,
+) -> tuple[int, int, int, int, bool]:
+    """Process a single page entry."""
+    if is_configured_template_page(page, args.template_title):
+        print(f"\033[93m[SKIP][template] pageid={pageid} "
+              f"title={page.get('title', '')}\033[0m")
+        return 0, 0, 0, 0, False
+
+    title = page.get("title", "")
+    content = extract_main_content(page)
+    if content is None:
+        return 0, 0, 0, 0, False
+
+    skip_reason = get_skip_reason(content, assert_user)
+    if skip_reason is not None:
+        print(
+            f"\033[93m[SKIP][{skip_reason}] pageid={pageid} title={title}\033[0m"
+        )
+        return 1, 1, 0, 0, False
+
+    new_text, report = normalise_page_isbn_templates(
+        content,
+        args,
+        xml_path,
+        template_preferred_map=template_preferred_map,
+        groups=loaded_groups,
+    )
+    if not report.total or new_text == content:
+        return 1, 0, 0, 0, False
+
+    if args.max_edits is not None and changed_so_far >= args.max_edits:
+        print(
+            f"\033[93m[LIMIT] Reached max_edits limit ({args.max_edits}), stopping.\033[0m"
+        )
+        return 1, 0, 0, 0, True
+
+    changed_flag, failed_flag, new_revid = _try_apply_changes(
+        session=session,
+        wiki_api=wiki_api,
+        pageid=pageid,
+        title=title,
+        new_text=new_text,
+        replacements=report.total,
+        args=args,
+        csrf_token=csrf_token,
+        assert_user=assert_user,
+        baserevid=extract_baserevid(page),
+        start_timestamp=start_timestamp,
+        summary=compose_summary(report, args.summary),
+    )
+    if changed_flag:
+        _maybe_update_edited_cache(
+            db_conn=db_conn,
+            args=args,
+            pageid=pageid,
+            page=page,
+            title=title,
+            new_revid=new_revid,
+            new_text=new_text,
+            status_page_title=status_page_title,
+        )
+    return 1, 0, int(changed_flag), int(failed_flag), False
 
 
 def process_pages(
     args: argparse.Namespace,
-    session: requests.Session,
+    session: requests.Session | None,
     wiki_api: str,
     bot_username: str,
     xml_path: Path,
@@ -514,73 +637,43 @@ def process_pages(
     csrf_token: str,
     start_timestamp: str = "",
     template_preferred_map: dict[str, str] | None = None,
+    groups: list[Group] | None = None,
+    db_conn: sqlite3.Connection | None = None,
+    status_page_title: str = "",
 ) -> tuple[int, int, int, int]:
     processed = 0
     skipped_bots = 0
     changed = 0
     failed = 0
     assert_user = normalise_assert_user(bot_username)
+    loaded_groups = groups if groups is not None else load_groups(xml_path)
 
     for pageid in pageids:
         page = pages_by_id.get(pageid)
         if page is None:
             continue
-        if is_configured_template_page(page, args.template_title):
-            print(f"\033[93m[SKIP][template] pageid={pageid} "
-                  f"title={page.get('title', '')}\033[0m")
-            continue
-
-        title = page.get("title", "")
-        content = extract_main_content(page)
-        if content is None:
-            continue
-
-        baserevid = extract_baserevid(page)
-        processed += 1
-
-        skip_reason = get_skip_reason(content, assert_user)
-        if skip_reason is not None:
-            skipped_bots += 1
-            print(
-                f"\033[93m[SKIP][{skip_reason}] pageid={pageid} title={title}\033[0m"
-            )
-            continue
-
-        new_text, report = normalise_page_isbn_templates(
-            content,
-            args,
-            xml_path,
-            template_preferred_map=template_preferred_map,
-        )
-        if not report.total or new_text == content:
-            continue
-
-        if args.max_edits is not None and changed >= args.max_edits:
-            print(
-                f"\033[93m[LIMIT] Reached max_edits limit ({args.max_edits}), stopping.\033[0m"
-            )
-            break
-
-        page_summary = compose_summary(report, args.summary)
-
-        changed_flag, failed_flag = _try_apply_changes(
+        p_inc, s_inc, c_inc, f_inc, hit_limit = _process_page_entry(
+            pageid=pageid,
+            page=page,
+            args=args,
             session=session,
             wiki_api=wiki_api,
-            pageid=pageid,
-            title=title,
-            new_text=new_text,
-            replacements=report.total,
-            args=args,
-            csrf_token=csrf_token,
             assert_user=assert_user,
-            baserevid=baserevid,
+            xml_path=xml_path,
+            csrf_token=csrf_token,
             start_timestamp=start_timestamp,
-            summary=page_summary,
+            template_preferred_map=template_preferred_map,
+            loaded_groups=loaded_groups,
+            changed_so_far=changed,
+            db_conn=db_conn,
+            status_page_title=status_page_title,
         )
-        if changed_flag:
-            changed += 1
-        if failed_flag:
-            failed += 1
+        processed += p_inc
+        skipped_bots += s_inc
+        changed += c_inc
+        failed += f_inc
+        if hit_limit:
+            break
 
     return processed, skipped_bots, changed, failed
 
@@ -622,6 +715,188 @@ def validate_xml_path(xml_arg: str) -> Path:
     return xml_path
 
 
+def _build_page_rows_for_cache(
+    pageids: list[int],
+    pages_by_id: dict[int, dict[str, Any]],
+    status_page_title: str,
+) -> list[tuple[int, int, str, int, str | None, str]]:
+    rows: list[tuple[int, int, str, int, str | None, str]] = []
+    for pid in pageids:
+        page = pages_by_id.get(pid)
+        if not isinstance(page, dict):
+            continue
+        title = page.get("title", "")
+        if title == status_page_title:
+            continue
+        content = extract_main_content(page)
+        revid_str = extract_baserevid(page)
+        if content is None or not revid_str.isdigit():
+            continue
+        ns = int(page.get("ns", 0))
+        sha1 = extract_main_sha1(page)
+        rows.append((pid, ns, title, int(revid_str), sha1, content))
+    return rows
+
+
+def _build_cached_page_dict(
+    pageid: int,
+    ns: int,
+    title: str,
+    revid: int,
+    content: str,
+) -> dict[str, Any]:
+    return {
+        "pageid": pageid,
+        "ns": ns,
+        "title": title,
+        "revisions": [{
+            "revid": revid,
+            "slots": {
+                "main": {
+                    "content": content
+                }
+            },
+        }],
+    }
+
+
+def _reconcile_cached_pages(
+    cached: dict[int, Any],
+    pageids: list[int],
+    meta_by_id: dict[int, dict[str, Any]],
+) -> tuple[dict[int, dict[str, Any]], list[tuple[int, str, int, int]],
+           list[int]]:
+    pages_by_id: dict[int, dict[str, Any]] = {}
+    meta_updates: list[tuple[int, str, int, int]] = []
+    to_fetch: list[int] = []
+
+    for pid in pageids:
+        meta = meta_by_id.get(pid)
+        if not isinstance(meta, dict):
+            continue
+        title = meta.get("title", "")
+        ns = int(meta.get("ns", 0))
+        revid_str = extract_baserevid(meta)
+        revid = int(revid_str) if revid_str.isdigit() else 0
+        sha1 = extract_main_sha1(meta)
+        cached_page = cached.get(pid)
+
+        rev_match = (cached_page is not None and revid > 0
+                     and revid == cached_page.latest_revision_id)
+        sha_match = (cached_page is not None and revid > 0 and sha1 is not None
+                     and cached_page.wiki_sha1 == sha1)
+
+        if rev_match or sha_match:
+            assert cached_page is not None
+            if not rev_match or (ns, title) != (cached_page.ns,
+                                                cached_page.title):
+                meta_updates.append((ns, title, revid, pid))
+            pages_by_id[pid] = _build_cached_page_dict(pid, ns, title, revid,
+                                                       cached_page.content)
+        else:
+            to_fetch.append(pid)
+
+    return pages_by_id, meta_updates, to_fetch
+
+
+def fetch_transcluded_with_cache(
+    session: requests.Session,
+    wiki_api: str,
+    template_title: str,
+    db_conn: sqlite3.Connection,
+    status_page_title: str,
+) -> tuple[list[int], dict[int, dict[str, Any]], str]:
+    if is_cache_empty(db_conn):
+        pageids, pages_by_id, curtimestamp = fetch_transcluded_pages_with_revisions(
+            session=session,
+            wiki_api=wiki_api,
+            template_title=template_title,
+            rvprop="content|ids|sha1",
+        )
+        rows = _build_page_rows_for_cache(pageids, pages_by_id,
+                                          status_page_title)
+        upsert_pages_batch(db_conn, rows)
+        print(f"Cache (transcludedin cold start): stored={len(rows)}")
+        return pageids, pages_by_id, curtimestamp
+
+    cached = load_cached_pages(db_conn)
+    pageids, meta_by_id, curtimestamp = fetch_transcluded_pages_with_revisions(
+        session=session,
+        wiki_api=wiki_api,
+        template_title=template_title,
+        rvprop="ids|sha1",
+    )
+    pages_by_id, meta_updates, to_fetch = _reconcile_cached_pages(
+        cached, pageids, meta_by_id)
+    update_page_metadata_batch(db_conn, meta_updates)
+
+    if to_fetch:
+        _, fetched_by_id, _ = fetch_pages_by_pageids_with_revisions(
+            session=session,
+            wiki_api=wiki_api,
+            pageids=to_fetch,
+        )
+        rows = _build_page_rows_for_cache(to_fetch, fetched_by_id,
+                                          status_page_title)
+        upsert_pages_batch(db_conn, rows)
+        pages_by_id |= fetched_by_id
+
+    deleted = delete_stale_pages(db_conn, set(pageids))
+    print(f"Cache (transcludedin): total={len(pageids)}, "
+          f"reused={len(pageids) - len(to_fetch)}, "
+          f"fetched={len(to_fetch)}, deleted={deleted}")
+    return pageids, pages_by_id, curtimestamp
+
+
+def run_offline_recalculation(
+    args: argparse.Namespace,
+    xml_path: Path,
+    db_path: Path,
+) -> int:
+    if not db_path.exists():
+        raise RuntimeError(f"SQLite cache not found: {db_path}")
+
+    args.dry_run = True
+    groups = load_groups(xml_path)
+    template_preferred_map = _default_template_map(args.template_title)
+
+    conn = init_db(db_path)
+    try:
+        cached_pages = iter_cached_pages(conn)
+    finally:
+        close_db(conn)
+
+    pageids = [page.page_id for page in cached_pages]
+    pages_by_id = {
+        page.page_id:
+        _build_cached_page_dict(
+            page.page_id,
+            page.ns,
+            page.title,
+            page.latest_revision_id,
+            page.content,
+        )
+        for page in cached_pages
+    }
+    print(f"Loaded cached pages (offline): {len(pageids)}")
+    processed, skipped_bots, changed, failed = process_pages(
+        args=args,
+        session=None,
+        wiki_api="",
+        bot_username="",
+        xml_path=xml_path,
+        pageids=pageids,
+        pages_by_id=pages_by_id,
+        csrf_token="",
+        start_timestamp="",
+        template_preferred_map=template_preferred_map,
+        groups=groups,
+    )
+    print(f"Done (offline). processed={processed}, changed={changed}, "
+          f"skipped_bots={skipped_bots}, failed={failed}")
+    return 0
+
+
 def run_normalisation_workflow(
     args: argparse.Namespace,
     session: requests.Session,
@@ -629,6 +904,7 @@ def run_normalisation_workflow(
     bot_username: str,
     bot_password: str,
     xml_path: Path,
+    db_path: Path,
 ) -> int:
     login_with_bot_password(
         session=session,
@@ -642,6 +918,8 @@ def run_normalisation_workflow(
         wiki_api=wiki_api,
         assert_user=assert_user,
     )
+    status_page_title = build_status_page_title(assert_user)
+    groups = load_groups(xml_path)
 
     # Fun little feature: announce ourselves as busy on our status subpage
     # as soon as we're logged in and hold a CSRF token. Opt-in — see
@@ -657,6 +935,7 @@ def run_normalisation_workflow(
         enabled=args.update_status_page,
     )
 
+    db_conn: sqlite3.Connection | None = None
     try:
         template_preferred_map = resolve_template_aliases(
             session=session,
@@ -673,6 +952,16 @@ def run_normalisation_workflow(
             print(
                 f"Fetched pages with revisions (debug pageids): {len(pages_by_id)}"
             )
+        elif args.query == "transcludedin":
+            db_conn = init_db(db_path)
+            pageids, pages_by_id, curtimestamp = fetch_transcluded_with_cache(
+                session=session,
+                wiki_api=wiki_api,
+                template_title=args.template_title,
+                db_conn=db_conn,
+                status_page_title=status_page_title,
+            )
+            print(f"Fetched pages ({args.query}): {len(pages_by_id)}")
         else:
             fetch_fn = _QUERY_STRATEGIES[args.query]
             pageids, pages_by_id, curtimestamp = fetch_fn(
@@ -693,12 +982,17 @@ def run_normalisation_workflow(
             csrf_token=csrf_token,
             start_timestamp=curtimestamp,
             template_preferred_map=template_preferred_map,
+            groups=groups,
+            db_conn=db_conn,
+            status_page_title=status_page_title,
         )
 
         print(f"Done. processed={processed}, changed={changed}, "
               f"skipped_bots={skipped_bots}, failed={failed}")
         return 0 if failed == 0 else 2
     finally:
+        if db_conn is not None:
+            close_db(db_conn)
         # Always try to flip back to idle before we exit, success or not.
         update_status_page(
             session=session,
@@ -748,10 +1042,20 @@ def execute(args: argparse.Namespace) -> int:
         # the env default.
         if args.edit_tags is None:
             args.edit_tags = os.environ.get("EDIT_TAGS", _FALLBACK_EDIT_TAGS)
+        if not args.db_path:
+            args.db_path = os.environ.get("DB_PATH", str(DEFAULT_DB_PATH))
+
+        xml_path = validate_xml_path(args.xml)
+
+        if args.offline:
+            return run_offline_recalculation(
+                args=args,
+                xml_path=xml_path,
+                db_path=Path(args.db_path),
+            )
 
         wiki_api, bot_username, bot_password, user_agent = parse_runtime_config(
             args)
-        xml_path = validate_xml_path(args.xml)
         session = build_session(user_agent)
 
         return run_normalisation_workflow(
@@ -761,6 +1065,7 @@ def execute(args: argparse.Namespace) -> int:
             bot_username=bot_username,
             bot_password=bot_password,
             xml_path=xml_path,
+            db_path=Path(args.db_path),
         )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -853,6 +1158,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Change tag(s) applied to edits, pipe-separated (e.g. 'Bot|test'). "
         "Pass an empty string to apply no tag. "
         "Overrides EDIT_TAGS in .env.",
+    )
+    parser.add_argument(
+        "--db-path",
+        default=None,
+        help="Path to SQLite cache database. Overrides DB_PATH in .env.",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Skip Wiki API login/fetch and run dry-run "
+        "normalisation against cached pages in SQLite.",
     )
     parser.add_argument(
         "--dry-run",

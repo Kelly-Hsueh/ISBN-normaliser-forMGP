@@ -7,6 +7,7 @@ import argparse
 import re
 import sys
 from dataclasses import dataclass
+import json
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +31,27 @@ from isbn_normalise import (
 )
 
 SPECIAL_NAMESPACE_ALIASES = frozenset({"special", "特殊"})
-BOOKSOURCE_PAGE_ALIASES = frozenset({"booksources", "書籍來源", "網絡書源", "網路書源", "网络书源"})
+_DEFAULT_BOOKSOURCE_PAGE_ALIASES = frozenset(
+    {"booksources", "書籍來源", "網絡書源", "網路書源", "网络书源"})
+
+
+def load_booksource_aliases(
+        aliases_path: Path | None = None) -> frozenset[str]:
+    path = aliases_path or Path(__file__).with_name("booksource_aliases.json")
+    if not path.is_file():
+        return _DEFAULT_BOOKSOURCE_PAGE_ALIASES
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return _DEFAULT_BOOKSOURCE_PAGE_ALIASES
+    if not isinstance(data, list):
+        return _DEFAULT_BOOKSOURCE_PAGE_ALIASES
+    loaded = frozenset(item for item in data
+                       if isinstance(item, str) and item.strip())
+    return loaded or _DEFAULT_BOOKSOURCE_PAGE_ALIASES
+
+
+BOOKSOURCE_PAGE_ALIASES = load_booksource_aliases()
 
 # ---------------------------------------------------------------------------
 # Change report
@@ -110,10 +131,10 @@ def get_template_label_value(
 ) -> str | None:
     if not template.has("2"):
         return None
-    label_str = str(template.get("2").value).strip()
-    if not label_str:
+    if label_str := str(template.get("2").value).strip():
+        return normalise_label_isbn(label_str, groups, convert_10_to_13)
+    else:
         return None
-    return normalise_label_isbn(label_str, groups, convert_10_to_13)
 
 
 def are_semantically_equal_isbns(
@@ -589,27 +610,28 @@ def normalise_isbn_templates(
     convert_10_to_13: bool = False,
     rehyphenate_equal_label: bool = False,
     template_preferred_map: dict[str, str] | None = None,
+    groups: list[Group] | None = None,
 ) -> tuple[str, ChangeReport]:
-    groups = load_groups(xml_path)
+    loaded_groups = groups if groups is not None else load_groups(xml_path)
     report = ChangeReport()
     template_name_aliases = parse_template_name_aliases(template_preferred_map)
 
     code = mwparserfromhell.parse(text)
     report += normalise_cite_book_isbn_templates(
         code,
-        groups,
+        loaded_groups,
         convert_10_to_13,
         template_name_aliases,
     )
     report += replace_booksource_links_with_isbn_templates(
         code,
-        groups,
+        loaded_groups,
         convert_10_to_13,
         template_preferred_map,
     )
     report += normalise_existing_isbn_templates(
         code,
-        groups,
+        loaded_groups,
         convert_10_to_13,
         rehyphenate_equal_label,
         template_name_aliases,
