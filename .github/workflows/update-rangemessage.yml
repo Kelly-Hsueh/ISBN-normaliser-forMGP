@@ -84,7 +84,7 @@ jobs:
           git config --local user.name "github-actions[bot]"
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git add RangeMessage.xml
-          commit_title="chore(deps): update RangeMessage.xml"
+          commit_title="chore(deps): update RangeMessage.xml [ci skip]"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
               commit_body="triggered manually by @${GITHUB_ACTOR}."
           else
