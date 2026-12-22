@@ -1,4 +1,5 @@
 [![Update Range File](https://github.com/Kelly-Hsueh/ISBN-normaliser-forMGP/actions/workflows/update-rangemessage.yml/badge.svg)](https://github.com/Kelly-Hsueh/ISBN-normaliser-forMGP/actions/workflows/update-rangemessage.yml)
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2FKelly-Hsueh%2FISBN-normaliser-forMGP.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2FKelly-Hsueh%2FISBN-normaliser-forMGP?ref=badge_shield)
 
 [中文](README.md) | [English](README.en.md)
 
@@ -362,3 +363,7 @@ BOT_PASSWORD=your_bot_password_here
 
 - [ISO 2108:2017](https://www.iso.org/standard/65483.html)
 - [国际 ISBN 中心](https://www.isbn-international.org/range_file_generation)
+
+
+## License
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2FKelly-Hsueh%2FISBN-normaliser-forMGP.svg?type=large)](https://app.fossa.com/projects/git%2Bgithub.com%2FKelly-Hsueh%2FISBN-normaliser-forMGP?ref=badge_large)
