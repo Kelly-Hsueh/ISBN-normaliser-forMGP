@@ -17,8 +17,8 @@
 ]>
 <ISBNRangeMessage>
   <MessageSource>International ISBN Agency</MessageSource>
-  <MessageSerialNumber>90197391-21ff-4250-b9f0-b4ad98c104a0</MessageSerialNumber>
-  <MessageDate>Wed, 16 Dec 2026 14:01:08 UTC</MessageDate>
+  <MessageSerialNumber>e0e6189d-acd0-47aa-b7aa-e625f141d552</MessageSerialNumber>
+  <MessageDate>Wed, 23 Dec 2026 09:40:29 UTC</MessageDate>
   <EAN.UCCPrefixes>
     <EAN.UCC>
       <Prefix>978</Prefix>
@@ -229,8 +229,12 @@
           <Length>2</Length>
         </Rule>
         <Rule>
-          <Range>0600000-0643249</Range>
+          <Range>0600000-0643149</Range>
           <Length>0</Length>
+        </Rule>
+        <Rule>
+          <Range>0643150-0643249</Range>
+          <Length>7</Length>
         </Rule>
         <Rule>
           <Range>0643250-0643749</Range>
@@ -4861,19 +4865,11 @@
       <Agency>Uzbekistan</Agency>
       <Rules>
         <Rule>
-          <Range>0000000-0099999</Range>
-          <Length>0</Length>
-        </Rule>
-        <Rule>
-          <Range>0100000-1899999</Range>
+          <Range>0000000-2199999</Range>
           <Length>2</Length>
         </Rule>
         <Rule>
-          <Range>1900000-2249999</Range>
-          <Length>0</Length>
-        </Rule>
-        <Rule>
-          <Range>2250000-4499999</Range>
+          <Range>2200000-4499999</Range>
           <Length>3</Length>
         </Rule>
         <Rule>
